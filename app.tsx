@@ -413,6 +413,7 @@ function FeedRowView({
   onDetach,
   onMoveSection,
   onReply,
+  onMarkAnswerDone,
 }: {
   row: FeedRow;
   sectionNames: Snapshot["sectionNames"];
@@ -424,6 +425,7 @@ function FeedRowView({
   onDetach: () => void;
   onMoveSection: () => void;
   onReply: (text: string) => Promise<void>;
+  onMarkAnswerDone: (heading: string) => Promise<void>;
 }) {
   const [replyDraft, setReplyDraft] = useState(() => readReplyDraft(row.id));
   const [replyOpen, setReplyOpen] = useState(() => replyDraft.length > 0);
@@ -507,9 +509,86 @@ function FeedRowView({
       event.currentTarget.form?.requestSubmit();
     }
   };
+  const answerVersion = row.answer?.version ?? null;
+  const baseKey = JSON.stringify([row.latestCompletionSeq, row.latestMessage]);
   const fingerprint = rowContentFingerprint(row);
   const [disclosure, setDisclosure] = useState<RowDisclosureState>(() =>
     readRowDisclosure(row.id, fingerprint),
+  );
+  const [doneState, setDoneState] = useState<{
+    version: string | null;
+    baseKey: string;
+    pending: string[];
+    completed: string[];
+  }>({
+    version: answerVersion,
+    baseKey,
+    pending: [],
+    completed: [],
+  });
+  const [doneError, setDoneError] = useState<string | null>(null);
+  const inFlightDoneRef = useRef(new Set<string>());
+  const answerVersionChanged = doneState.version !== answerVersion;
+  const baseChanged = doneState.baseKey !== baseKey;
+  if (answerVersionChanged || baseChanged) {
+    // Keep the row open when the version changed because of a Done click in this row.
+    const keepExpanded =
+      disclosure.expanded &&
+      !baseChanged &&
+      (doneState.pending.length > 0 || doneState.completed.length > 0);
+    if (keepExpanded) {
+      setDisclosure({ expanded: true, fingerprint });
+    }
+    setDoneState({
+      version: answerVersion,
+      baseKey,
+      pending: baseChanged ? [] : doneState.pending,
+      completed: [],
+    });
+  }
+  const markDone = (heading: string) => {
+    if (inFlightDoneRef.current.has(heading)) return;
+    inFlightDoneRef.current.add(heading);
+    const startVersion = answerVersion;
+    setDoneError(null);
+    setDoneState((current) =>
+      current.pending.includes(heading)
+        ? current
+        : { ...current, pending: [...current.pending, heading] },
+    );
+    void onMarkAnswerDone(heading)
+      .then(
+        () => {
+          setDoneState((current) => ({
+            ...current,
+            pending: current.pending.filter((item) => item !== heading),
+            completed:
+              current.version === startVersion &&
+              !current.completed.includes(heading)
+                ? [...current.completed, heading]
+                : current.completed,
+          }));
+        },
+        (cause) => {
+          setDoneState((current) => ({
+            ...current,
+            pending: current.pending.filter((item) => item !== heading),
+          }));
+          setDoneError(`Cannot mark "${heading}" as done: ${boundedError(cause)}`);
+        },
+      )
+      .finally(() => {
+        inFlightDoneRef.current.delete(heading);
+      });
+  };
+  const hiddenTopics = useMemo(
+    () =>
+      new Set([
+        ...(row.answer?.done ?? []),
+        ...doneState.pending,
+        ...doneState.completed,
+      ]),
+    [row.answer?.done, doneState.pending, doneState.completed],
   );
   const expanded =
     disclosure.fingerprint === fingerprint && disclosure.expanded;
@@ -673,14 +752,22 @@ function FeedRowView({
         className="mt-2.5 border-t border-border/60 pt-2.5"
       >
         {row.answer === null ? null : row.answer.kind === "html" ? (
-          <NativeHtml
-            content={row.answer.content}
-            baseUrl={row.answer.baseUrl}
-            threadId={row.id}
-            hostId={row.answer.hostId}
-            storageRootPath={row.answer.storageRootPath}
-            done={row.answer.done}
-          />
+          <>
+            <NativeHtml
+              content={row.answer.content}
+              baseUrl={row.answer.baseUrl}
+              threadId={row.id}
+              hostId={row.answer.hostId}
+              storageRootPath={row.answer.storageRootPath}
+              hiddenTopics={hiddenTopics}
+              onDone={markDone}
+            />
+            {doneError === null ? null : (
+              <p role="alert" className="mt-2 break-words text-xs text-destructive">
+                {doneError}
+              </p>
+            )}
+          </>
         ) : (
           <Markdown
             content={row.answer.content}
@@ -949,6 +1036,14 @@ function FeedPanelContent({
     );
     void refresh();
   };
+  const markAnswerDone = async (row: FeedRow, heading: string) => {
+    await rpc.call("markAnswerDone", {
+      surfaceThreadId: threadId,
+      threadId: row.id,
+      heading,
+    });
+    void refresh();
+  };
   const archive = async (row: FeedRow) => {
     if (mutation !== null) return;
     supersedeRefresh();
@@ -1050,6 +1145,7 @@ function FeedPanelContent({
                     onDetach={() => void detach(row)}
                     onMoveSection={() => void moveSection(row)}
                     onReply={(text) => sendReply(row, text)}
+                    onMarkAnswerDone={(heading) => markAnswerDone(row, heading)}
                   />
                 ))}
               </ul>

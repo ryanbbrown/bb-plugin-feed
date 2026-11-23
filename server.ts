@@ -254,6 +254,7 @@ export default async function plugin(bb: BbPluginApi) {
     moveSection: (input) => service.moveSection(input),
     archiveThread: (input) => service.archiveThread(input),
     sendReply: (input) => service.sendReply(input),
+    markAnswerDone: (input) => service.markAnswerDone(input),
   });
 
   bb.agents.registerTool({

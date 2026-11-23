@@ -51,6 +51,22 @@ export async function readAnswer(
   }
 }
 
+const emptyObjectSchema = z.object({}).passthrough();
+
+/** Marks one "For you" topic done in the Answer Panel plugin. */
+export async function markAnswerDone(
+  bb: BbPluginApi,
+  threadId: string,
+  heading: string,
+): Promise<void> {
+  await bb.sdk.plugins.callRpc({
+    pluginId: "answer-panel",
+    method: "markDone",
+    input: { threadId, heading },
+    outputSchema: emptyObjectSchema,
+  });
+}
+
 const ENTITIES: Record<string, string> = {
   amp: "&",
   lt: "<",

@@ -70,6 +70,7 @@ function renderQueue(options: QueueRenderOptions = {}) {
     moveSection: () => ({ sectionId: "section-1" }),
     archiveThread: () => ({ archived: true }),
     sendReply: () => ({ accepted: true }),
+    markAnswerDone: () => ({}),
     ...rpc,
   };
   return renderSlot<PluginThreadPanelProps, typeof rpcContract>(

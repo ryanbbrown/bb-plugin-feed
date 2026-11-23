@@ -23,8 +23,15 @@ blockquote{margin:.6em 0;padding-left:12px;border-left:3px solid var(--border);c
 img,svg{max-width:100%}
 b,strong{font-weight:600}
 .answer-pane-file,.answer-pane-file *:not(svg,path){display:inline;margin:0;padding:0;font:inherit;color:inherit}
+.answer-pane-topic{display:flex;align-items:baseline;gap:8px}
+.answer-pane-topic-text{flex:1;min-width:0}
+.answer-pane-done{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid var(--border);border-radius:6px;padding:1px 8px;font-size:12px;font-weight:500;color:var(--muted-foreground);background:transparent;cursor:pointer}
+.answer-pane-done:hover{color:var(--foreground);background:var(--muted)}
 .answer-pane-hidden{display:none!important}
 `;
+
+const CHECK_ICON =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 
 /** Trimmed text with runs of whitespace collapsed; the identity of a topic heading. Same rule as the Answer Panel plugin. */
 function headingKey(text: string): string {
@@ -61,6 +68,26 @@ function forYouHeadings(container: HTMLElement): HTMLElement[] {
     if (child.tagName === "H3" && child instanceof HTMLElement) headings.push(child);
   }
   return headings;
+}
+
+/** Adds a Done button to each "For you" topic heading, and keeps the heading's key in `data-topic`. */
+function addDoneButtons(container: HTMLElement, onDone: (key: string) => void): void {
+  for (const heading of forYouHeadings(container)) {
+    const key = headingKey(heading.textContent ?? "");
+    if (key === "") continue;
+    heading.dataset.topic = key;
+    const text = document.createElement("span");
+    text.className = "answer-pane-topic-text";
+    text.append(...Array.from(heading.childNodes));
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "answer-pane-done";
+    button.title = "Mark as done";
+    button.innerHTML = `${CHECK_ICON}Done`;
+    button.addEventListener("click", () => onDone(key));
+    heading.classList.add("answer-pane-topic");
+    heading.append(text, button);
+  }
 }
 
 const REMOVED_ELEMENTS = "script,iframe,frame,object,embed,base,meta,link,noscript,template,form";
@@ -257,18 +284,22 @@ export function NativeHtml({
   threadId,
   hostId,
   storageRootPath,
-  done,
+  hiddenTopics,
+  onDone,
 }: {
   content: string;
   baseUrl: string;
   threadId: string;
   hostId: string;
   storageRootPath: string;
-  /** Headings of "For you" topics to hide. */
-  done: readonly string[];
+  /** Keys of "For you" topics to hide. */
+  hiddenTopics: ReadonlySet<string>;
+  onDone: (key: string) => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [links, setLinks] = useState<Link[]>([]);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
 
   useLayoutEffect(() => {
     const container = root.current;
@@ -278,6 +309,7 @@ export function NativeHtml({
     // Nesting keeps the base styles and the answer's CSS inside the pane.
     style.textContent = `.answer-pane-html{${BASE_CSS}}\n.answer-pane-html{${css}}`;
     container.replaceChildren(style, ...Array.from(body.childNodes));
+    addDoneButtons(container, (key) => onDoneRef.current(key));
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
   }, [content, baseUrl]);
 
@@ -286,11 +318,10 @@ export function NativeHtml({
   useLayoutEffect(() => {
     const container = root.current;
     if (container === null) return;
-    const hidden = new Set(done.map(headingKey));
     const headings = forYouHeadings(container);
     let allHidden = headings.length > 0;
     for (const heading of headings) {
-      const hide = hidden.has(headingKey(heading.textContent ?? ""));
+      const hide = hiddenTopics.has(heading.dataset.topic ?? "");
       allHidden &&= hide;
       for (let node: Node | null = heading; node !== null; node = node.nextSibling) {
         if (node !== heading && isTopicEnd(node)) break;
@@ -301,7 +332,7 @@ export function NativeHtml({
     if (section === null) return;
     section.heading.classList.toggle("answer-pane-hidden", allHidden);
     section.rule?.classList.toggle("answer-pane-hidden", allHidden);
-  }, [content, baseUrl, done]);
+  }, [content, baseUrl, hiddenTopics]);
 
   // In-page links (#id) scroll inside the pane and leave BB's URL alone.
   useLayoutEffect(() => {

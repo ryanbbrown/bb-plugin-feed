@@ -8,7 +8,7 @@ import {
 import type { FeedAnswer, FeedRow } from "./contract.js";
 import { projectFeed, type ThreadFacts } from "./projection.js";
 import type { FeedStore } from "./store.js";
-import { readAnswer } from "./answers.js";
+import { markAnswerDone, readAnswer } from "./answers.js";
 import { latestAgentMessage } from "./summaries.js";
 
 type ThreadListEntry = Awaited<
@@ -402,6 +402,18 @@ export class FeedService {
     });
     this.publish(input.threadId, "reply-sent");
     return { accepted: true };
+  }
+
+  async markAnswerDone(input: {
+    surfaceThreadId: string;
+    threadId: string;
+    heading: string;
+  }): Promise<Record<string, never>> {
+    await this.authorizedManager(input.surfaceThreadId);
+    await this.requireFeedThread(input.threadId);
+    await markAnswerDone(this.bb, input.threadId, input.heading);
+    this.publish(input.threadId, "answer-done");
+    return {};
   }
 
   /** R22: the manager marks the latest result of a managed child `needs_response`. */

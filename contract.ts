@@ -63,6 +63,11 @@ const threadIdSchema = z.string().min(1).max(200);
 const replyTextSchema = z
   .string()
   .refine((value) => value.trim().length > 0, "Reply text is required");
+const topicHeadingSchema = z
+  .string()
+  .min(1)
+  .max(1000)
+  .refine((value) => value.trim().length > 0, "Topic heading is required");
 
 const surfaceInput = z
   .object({
@@ -112,5 +117,9 @@ export const rpcContract = defineRpcContract({
   sendReply: {
     input: rowInput.extend({ text: replyTextSchema }).strict(),
     output: z.object({ accepted: z.literal(true) }).strict(),
+  },
+  markAnswerDone: {
+    input: rowInput.extend({ heading: topicHeadingSchema }).strict(),
+    output: z.object({}).strict(),
   },
 });
