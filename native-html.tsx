@@ -16,9 +16,16 @@ a{color:var(--primary);text-decoration:underline;text-underline-offset:2px;curso
 code{font-family:var(--font-mono,ui-monospace,monospace);font-size:.9em;background:var(--muted);border-radius:4px;padding:.1em .3em}
 pre{background:var(--muted);border-radius:var(--radius,6px);padding:10px 12px;overflow:auto}
 pre code{background:none;padding:0}
-table{border-collapse:collapse;width:100%;font-size:.95em}
+table{border-collapse:collapse;width:100%!important;max-width:none!important;table-layout:auto!important;font-size:.95em}
 th,td{border:1px solid var(--border);padding:4px 8px;text-align:left;vertical-align:top}
+th,td,th :not(pre,pre *),td :not(pre,pre *){white-space:normal!important;overflow-wrap:break-word!important;word-break:normal!important}
+.answer-pane-table-tight :is(th,td,th :not(pre,pre *),td :not(pre,pre *)){overflow-wrap:anywhere!important}
+th,td{min-width:0!important;max-width:none!important}
 th{background:var(--muted);font-weight:600}
+.answer-pane-table{overflow-x:auto}
+.answer-pane-resizable{position:relative}
+.answer-pane-col-resize{position:absolute;top:0;right:-3px;width:6px;height:100%;cursor:col-resize;touch-action:none;user-select:none;z-index:1}
+.answer-pane-col-resize:hover,.answer-pane-col-resize:active{background:var(--primary);opacity:.5}
 blockquote{margin:.6em 0;padding-left:12px;border-left:3px solid var(--border);color:var(--muted-foreground)}
 img,svg{max-width:100%}
 b,strong{font-weight:600}
@@ -88,6 +95,104 @@ function addDoneButtons(container: HTMLElement, onDone: (key: string) => void): 
     heading.classList.add("answer-pane-topic");
     heading.append(text, button);
   }
+}
+
+const MIN_COLUMN_WIDTH = 40;
+
+/** Column widths as fractions of the table width, by table header text, so that they stay when the agent rewrites the answer. */
+type ColumnWidths = Map<string, number[]>;
+
+function headerKey(row: HTMLTableRowElement): string {
+  return Array.from(row.cells, (cell) => `${cell.colSpan}:${headingKey(cell.textContent ?? "")}`).join("|");
+}
+
+/** Gives the table fixed layout with a <colgroup> of widths in fractions of the table width, and returns its <col> elements. */
+function setColumnWidths(table: HTMLTableElement, fractions: number[]): HTMLTableColElement[] {
+  table.querySelectorAll("colgroup,col").forEach((element) => element.remove());
+  const group = document.createElement("colgroup");
+  const cols = fractions.map((fraction) => {
+    const col = document.createElement("col");
+    col.style.width = `${fraction * 100}%`;
+    return col;
+  });
+  group.append(...cols);
+  table.insertBefore(group, table.caption?.nextSibling ?? table.firstChild);
+  table.style.setProperty("table-layout", "fixed", "important");
+  return cols;
+}
+
+/** Current widths of the table's columns in pixels, measured from its first row. */
+function measureColumns(row: HTMLTableRowElement): number[] {
+  return Array.from(row.cells).flatMap((cell) => Array<number>(cell.colSpan).fill(cell.getBoundingClientRect().width / cell.colSpan));
+}
+
+/**
+ * Puts each table in a horizontal scroll box and adds a drag handle between each two columns of its first row.
+ * Dragging a handle moves width between the two columns beside it, so the table keeps the pane width.
+ * Returns a function that stops watching the scroll boxes' widths.
+ */
+function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): () => void {
+  // A collapsed card has no width, so the fit check runs again each time a scroll box gets a new width.
+  const fit = new ResizeObserver((entries) => {
+    for (const { target } of entries) {
+      const table = target.firstElementChild;
+      if (!(table instanceof HTMLTableElement) || target.clientWidth === 0) continue;
+      table.classList.remove("answer-pane-table-tight");
+      // Words break only between letters when the table cannot fit the pane otherwise.
+      if (table.offsetWidth > target.clientWidth) table.classList.add("answer-pane-table-tight");
+    }
+  });
+  for (const table of Array.from(container.querySelectorAll("table"))) {
+    const header = table.rows[0];
+    if (header === undefined || header.cells.length === 0) continue;
+    const key = headerKey(header);
+    const wrapper = document.createElement("div");
+    wrapper.className = "answer-pane-table";
+    table.replaceWith(wrapper);
+    wrapper.append(table);
+    fit.observe(wrapper);
+    const cells = Array.from(header.cells);
+    const count = cells.reduce((sum, cell) => sum + cell.colSpan, 0);
+    const known = saved.get(key);
+    if (known?.length === count) setColumnWidths(table, known);
+    let column = 0;
+    for (const cell of cells.slice(0, -1)) {
+      column += cell.colSpan;
+      const index = column - 1;
+      const handle = document.createElement("span");
+      handle.className = "answer-pane-col-resize";
+      handle.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        const widths = measureColumns(header);
+        const total = widths.reduce((sum, width) => sum + width, 0);
+        const fractions = widths.map((width) => width / total);
+        const cols = setColumnWidths(table, fractions);
+        const startX = event.clientX;
+        const [left, right] = [widths[index]!, widths[index + 1]!];
+        handle.setPointerCapture(event.pointerId);
+        const onMove = (move: PointerEvent) => {
+          const delta = Math.min(Math.max(move.clientX - startX, MIN_COLUMN_WIDTH - left), right - MIN_COLUMN_WIDTH);
+          fractions[index] = (left + delta) / total;
+          fractions[index + 1] = (right - delta) / total;
+          cols[index]!.style.width = `${fractions[index] * 100}%`;
+          cols[index + 1]!.style.width = `${fractions[index + 1] * 100}%`;
+        };
+        const onUp = () => {
+          handle.removeEventListener("pointermove", onMove);
+          handle.removeEventListener("pointerup", onUp);
+          handle.removeEventListener("pointercancel", onUp);
+          saved.set(key, [...fractions]);
+        };
+        handle.addEventListener("pointermove", onMove);
+        handle.addEventListener("pointerup", onUp);
+        handle.addEventListener("pointercancel", onUp);
+      });
+      cell.classList.add("answer-pane-resizable");
+      cell.append(handle);
+    }
+  }
+  return () => fit.disconnect();
 }
 
 const REMOVED_ELEMENTS = "script,iframe,frame,object,embed,base,meta,link,noscript,template,form";
@@ -300,6 +405,7 @@ export function NativeHtml({
   const [links, setLinks] = useState<Link[]>([]);
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
+  const columnWidths = useRef<ColumnWidths>(new Map());
 
   useLayoutEffect(() => {
     const container = root.current;
@@ -310,7 +416,9 @@ export function NativeHtml({
     style.textContent = `.answer-pane-html{${BASE_CSS}}\n.answer-pane-html{${css}}`;
     container.replaceChildren(style, ...Array.from(body.childNodes));
     addDoneButtons(container, (key) => onDoneRef.current(key));
+    const stopFit = makeColumnsResizable(container, columnWidths.current);
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
+    return stopFit;
   }, [content, baseUrl]);
 
   // A topic is its <h3> and the elements after it up to the next <h2>, <h3>, or <hr>.
