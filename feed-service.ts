@@ -119,7 +119,7 @@ function threadTitle(thread: Pick<ThreadListEntry, "title" | "titleFallback">): 
 }
 
 export class FeedService {
-  /** The latest agent message and answer file per thread, keyed by the result seq they were read at. */
+  /** The latest agent message (cached per result seq) and last answer read (for knownVersion checks), per thread. */
   private readonly latestMessages = new Map<
     string,
     { seq: number; message: string | null; answer: FeedAnswer | null }
@@ -515,21 +515,19 @@ export class FeedService {
         nextIndex += 1;
         const thread = threads[index];
         if (thread === undefined) return;
-        const [completion, terminalList] = await Promise.all([
+        const cached = this.latestMessages.get(thread.id);
+        const [completion, terminalList, answer] = await Promise.all([
           this.latestCompletion(thread.id),
           this.bb.sdk.terminals.list({
             scope: { kind: "thread", threadId: thread.id },
           }),
+          readAnswer(this.bb, thread.id, cached?.answer ?? null),
         ]);
         // Reading the latest message scans up to 100 events, so it runs once per result.
-        const cached = this.latestMessages.get(thread.id);
-        const [latestMessage, answer] =
+        const latestMessage =
           cached?.seq === completion.seq
-            ? [cached.message, cached.answer]
-            : await Promise.all([
-                latestAgentMessage(this.bb.sdk, thread.id),
-                readAnswer(this.bb, thread.id),
-              ]);
+            ? cached.message
+            : await latestAgentMessage(this.bb.sdk, thread.id);
         this.latestMessages.set(thread.id, {
           seq: completion.seq,
           message: latestMessage,

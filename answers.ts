@@ -9,59 +9,160 @@ const answerPanelReadSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.enum(["markdown", "html"]),
-      sha256: z.string(),
+      version: z.string(),
       content: z.string(),
       baseUrl: z.string(),
       storageRootPath: z.string(),
       hostId: z.string(),
+      done: z.array(z.string()),
     })
     .passthrough(),
 ]);
 
-/** The thread's answer file, or null when it has none or the Answer Panel plugin cannot read it. */
+/**
+ * The thread's answer file, or null when it has none or the Answer Panel plugin cannot read it.
+ * When `known` is provided and its version matches, returns `known` without re-fetching content.
+ */
 export async function readAnswer(
   bb: BbPluginApi,
   threadId: string,
+  known: FeedAnswer | null = null,
 ): Promise<FeedAnswer | null> {
   try {
     const result = await bb.sdk.plugins.callRpc({
       pluginId: "answer-panel",
       method: "read",
-      input: { threadId, knownSha256: null },
+      input: { threadId, knownVersion: known?.version ?? null },
       outputSchema: answerPanelReadSchema,
     });
+    if (result.kind === "unchanged") return known;
     if (result.kind !== "markdown" && result.kind !== "html") return null;
     return {
       kind: result.kind,
-      sha256: result.sha256,
+      version: result.version,
       content: result.content,
       baseUrl: result.baseUrl,
       storageRootPath: result.storageRootPath,
       hostId: result.hostId,
+      done: result.done,
     };
   } catch {
     return null;
   }
 }
 
+const ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+};
+
+function decodeEntities(text: string): string {
+  return text.replace(
+    /&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/giu,
+    (match, entity: string) => {
+      if (entity[0] === "#") {
+        const code =
+          entity[1] === "x" || entity[1] === "X"
+            ? parseInt(entity.slice(2), 16)
+            : parseInt(entity.slice(1), 10);
+        return code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
+      }
+      return ENTITIES[entity.toLowerCase()] ?? match;
+    },
+  );
+}
+
+/** Trimmed text with runs of whitespace collapsed; the identity of a topic heading. */
+function headingKey(text: string): string {
+  return text.replace(/\s+/gu, " ").trim();
+}
+
+interface Marker {
+  tag: "h2" | "h3" | "hr" | "end";
+  start: number;
+  text: string;
+}
+
+/**
+ * Removes "For you" topics whose headings are in `done` from HTML answer text.
+ * When every "For you" topic is done, removes the "For you" heading as well.
+ */
+export function stripDoneTopics(html: string, done: readonly string[]): string {
+  if (done.length === 0) return html;
+  const hidden = new Set(done.map(headingKey).filter(Boolean));
+  if (hidden.size === 0) return html;
+
+  // Blank out comments and non-content elements so tags inside them do not count; offsets stay the same.
+  const masked = html.replace(
+    /<!--[\s\S]*?-->|<(style|script|template|noscript)\b[\s\S]*?<\/\1\s*>/giu,
+    (match) => " ".repeat(match.length),
+  );
+  const markers: Marker[] = [];
+  for (const match of masked.matchAll(
+    /<(h[23])\b[^>]*>([\s\S]*?)<\/\1\s*>|<hr\b[^>]*>|<\/body\s*>/giu,
+  )) {
+    const tag = match[1]
+      ? (match[1].toLowerCase() as "h2" | "h3")
+      : /^<hr/iu.test(match[0])
+        ? "hr"
+        : "end";
+    const text = match[2]
+      ? headingKey(decodeEntities(match[2].replace(/<[^>]*>/gu, "")))
+      : "";
+    markers.push({ tag, start: match.index, text });
+  }
+  markers.push({ tag: "end", start: html.length, text: "" });
+
+  const forYou = markers.findIndex(
+    (marker) => marker.tag === "h2" && marker.text.toLowerCase() === "for you",
+  );
+  if (forYou < 0) return html;
+  let sectionEnd = forYou + 1;
+  while (markers[sectionEnd]!.tag === "h3") sectionEnd += 1;
+  const topics = markers.slice(forYou + 1, sectionEnd);
+  if (topics.length === 0) return html;
+
+  const hiddenIndices = topics
+    .map((topic, index) => (hidden.has(topic.text) ? index : -1))
+    .filter((index) => index >= 0);
+  if (hiddenIndices.length === 0) return html;
+  if (hiddenIndices.length === topics.length) {
+    return (
+      html.slice(0, markers[forYou]!.start) +
+      html.slice(markers[sectionEnd]!.start)
+    );
+  }
+
+  let result = html;
+  for (let i = hiddenIndices.length - 1; i >= 0; i -= 1) {
+    const topicPos = forYou + 1 + hiddenIndices[i]!;
+    result =
+      result.slice(0, markers[topicPos]!.start) +
+      result.slice(markers[topicPos + 1]!.start);
+  }
+  return result;
+}
+
 /** Plain text of an HTML answer, for the summary call. */
 export function htmlToText(html: string): string {
-  return html
-    .replace(/<(script|style|template|noscript)\b[\s\S]*?<\/\1\s*>/giu, " ")
-    .replace(/<!--[\s\S]*?-->/gu, " ")
-    .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr)\b[^>]*>/giu, "\n")
-    .replace(/<[^>]*>/gu, " ")
-    .replace(/&nbsp;/gu, " ")
-    .replace(/&lt;/gu, "<")
-    .replace(/&gt;/gu, ">")
-    .replace(/&quot;/gu, '"')
-    .replace(/&#39;/gu, "'")
-    .replace(/&amp;/gu, "&")
+  return decodeEntities(
+    html
+      .replace(/<(script|style|template|noscript)\b[\s\S]*?<\/\1\s*>/giu, " ")
+      .replace(/<!--[\s\S]*?-->/gu, " ")
+      .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr)\b[^>]*>/giu, "\n")
+      .replace(/<[^>]*>/gu, " "),
+  )
     .replace(/[ \t]+/gu, " ")
     .replace(/\s*\n\s*/gu, "\n")
     .trim();
 }
 
 export function answerText(answer: FeedAnswer): string {
-  return answer.kind === "html" ? htmlToText(answer.content) : answer.content;
+  return answer.kind === "html"
+    ? htmlToText(stripDoneTopics(answer.content, answer.done))
+    : answer.content;
 }

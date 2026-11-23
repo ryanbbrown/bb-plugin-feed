@@ -19,7 +19,8 @@ export const rowStateSchema = z.enum([
 export const feedAnswerSchema = z
   .object({
     kind: z.enum(["markdown", "html"]),
-    sha256: z.string(),
+    /** Changes when the answer file or the done list changes. */
+    version: z.string(),
     content: z.string(),
     /** Base URL for relative links and assets in an HTML answer. */
     baseUrl: z.string(),
@@ -27,6 +28,8 @@ export const feedAnswerSchema = z
     storageRootPath: z.string(),
     /** The thread's machine, for links to absolute file paths. */
     hostId: z.string(),
+    /** Headings of "For you" topics to hide. */
+    done: z.array(z.string()),
   })
   .strict();
 

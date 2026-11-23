@@ -23,7 +23,45 @@ blockquote{margin:.6em 0;padding-left:12px;border-left:3px solid var(--border);c
 img,svg{max-width:100%}
 b,strong{font-weight:600}
 .answer-pane-file,.answer-pane-file *:not(svg,path){display:inline;margin:0;padding:0;font:inherit;color:inherit}
+.answer-pane-hidden{display:none!important}
 `;
+
+/** Trimmed text with runs of whitespace collapsed; the identity of a topic heading. Same rule as the Answer Panel plugin. */
+function headingKey(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function isTopicEnd(node: Node): boolean {
+  return node instanceof Element && ["H2", "H3", "HR"].includes(node.tagName);
+}
+
+function isForYou(element: Element): boolean {
+  return element.tagName === "H2" && headingKey(element.textContent ?? "").toLowerCase() === "for you";
+}
+
+/** The "For you" <h2> and its <hr>: the <hr> that ends the section, or else the <hr> before the <h2>. */
+function forYouSection(container: HTMLElement): { heading: Element; rule: Element | null } | null {
+  const children = Array.from(container.children);
+  const start = children.findIndex(isForYou);
+  if (start < 0) return null;
+  const end = children.slice(start + 1).find((child) => child.tagName === "H2" || child.tagName === "HR");
+  const before = children[start - 1];
+  const rule = end?.tagName === "HR" ? end : before?.tagName === "HR" ? before : null;
+  return { heading: children[start]!, rule };
+}
+
+/** The <h3> topic headings of the "For you" section: from <h2>For you</h2> to the next <h2> or <hr>. */
+function forYouHeadings(container: HTMLElement): HTMLElement[] {
+  const children = Array.from(container.children);
+  const start = children.findIndex(isForYou);
+  if (start < 0) return [];
+  const headings: HTMLElement[] = [];
+  for (const child of children.slice(start + 1)) {
+    if (child.tagName === "H2" || child.tagName === "HR") break;
+    if (child.tagName === "H3" && child instanceof HTMLElement) headings.push(child);
+  }
+  return headings;
+}
 
 const REMOVED_ELEMENTS = "script,iframe,frame,object,embed,base,meta,link,noscript,template,form";
 
@@ -219,12 +257,15 @@ export function NativeHtml({
   threadId,
   hostId,
   storageRootPath,
+  done,
 }: {
   content: string;
   baseUrl: string;
   threadId: string;
   hostId: string;
   storageRootPath: string;
+  /** Headings of "For you" topics to hide. */
+  done: readonly string[];
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [links, setLinks] = useState<Link[]>([]);
@@ -239,6 +280,28 @@ export function NativeHtml({
     container.replaceChildren(style, ...Array.from(body.childNodes));
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
   }, [content, baseUrl]);
+
+  // A topic is its <h3> and the elements after it up to the next <h2>, <h3>, or <hr>.
+  // When every topic is hidden, the "For you" <h2> and its <hr> hide too.
+  useLayoutEffect(() => {
+    const container = root.current;
+    if (container === null) return;
+    const hidden = new Set(done.map(headingKey));
+    const headings = forYouHeadings(container);
+    let allHidden = headings.length > 0;
+    for (const heading of headings) {
+      const hide = hidden.has(headingKey(heading.textContent ?? ""));
+      allHidden &&= hide;
+      for (let node: Node | null = heading; node !== null; node = node.nextSibling) {
+        if (node !== heading && isTopicEnd(node)) break;
+        if (node instanceof Element) node.classList.toggle("answer-pane-hidden", hide);
+      }
+    }
+    const section = forYouSection(container);
+    if (section === null) return;
+    section.heading.classList.toggle("answer-pane-hidden", allHidden);
+    section.rule?.classList.toggle("answer-pane-hidden", allHidden);
+  }, [content, baseUrl, done]);
 
   // In-page links (#id) scroll inside the pane and leave BB's URL alone.
   useLayoutEffect(() => {

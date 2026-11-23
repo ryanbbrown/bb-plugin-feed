@@ -295,7 +295,7 @@ interface RowDisclosureState {
 }
 
 function rowContentFingerprint(row: FeedRow): string {
-  return JSON.stringify([row.latestCompletionSeq, row.latestMessage, row.answer?.sha256 ?? null]);
+  return JSON.stringify([row.latestCompletionSeq, row.latestMessage, row.answer?.version ?? null]);
 }
 
 function disclosureStorageKey(threadId: string): string {
@@ -679,6 +679,7 @@ function FeedRowView({
             threadId={row.id}
             hostId={row.answer.hostId}
             storageRootPath={row.answer.storageRootPath}
+            done={row.answer.done}
           />
         ) : (
           <Markdown
