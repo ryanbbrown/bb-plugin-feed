@@ -45,33 +45,44 @@ function headingKey(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-function isTopicEnd(node: Node): boolean {
-  return node instanceof Element && ["H2", "H3", "HR"].includes(node.tagName);
-}
-
 function isForYou(element: Element): boolean {
   return element.tagName === "H2" && headingKey(element.textContent ?? "").toLowerCase() === "for you";
 }
 
-/** The "For you" <h2> and its <hr>: the <hr> that ends the section, or else the <hr> before the <h2>. */
-function forYouSection(container: HTMLElement): { heading: Element; rule: Element | null } | null {
+interface ForYouSection {
+  heading: Element;
+  /** First element after the "For you" body: the <hr> before the next <h2>, the next <h2>, or null. */
+  end: Element | null;
+  /** The section divider <hr> to hide when the whole section hides. */
+  rule: Element | null;
+}
+
+/** The "For you" <h2>, where its body ends, and its section divider <hr>. */
+function forYouSection(container: HTMLElement): ForYouSection | null {
   const children = Array.from(container.children);
   const start = children.findIndex(isForYou);
   if (start < 0) return null;
-  const end = children.slice(start + 1).find((child) => child.tagName === "H2" || child.tagName === "HR");
+  const nextH2Index = children.findIndex((child, index) => index > start && child.tagName === "H2");
+  const nextH2 = nextH2Index >= 0 ? children[nextH2Index]! : null;
+  const beforeNextH2 = nextH2Index > start + 1 ? children[nextH2Index - 1]! : null;
+  const trailingRule = beforeNextH2?.tagName === "HR" ? beforeNextH2 : null;
   const before = children[start - 1];
-  const rule = end?.tagName === "HR" ? end : before?.tagName === "HR" ? before : null;
-  return { heading: children[start]!, rule };
+  const leadingRule = nextH2 === null && before?.tagName === "HR" ? before : null;
+  return {
+    heading: children[start]!,
+    end: trailingRule ?? nextH2,
+    rule: trailingRule ?? leadingRule,
+  };
 }
 
-/** The <h3> topic headings of the "For you" section: from <h2>For you</h2> to the next <h2> or <hr>. */
+/** The <h3> topic headings of the "For you" section: from <h2>For you</h2> to the next <h2>. */
 function forYouHeadings(container: HTMLElement): HTMLElement[] {
   const children = Array.from(container.children);
   const start = children.findIndex(isForYou);
   if (start < 0) return [];
   const headings: HTMLElement[] = [];
   for (const child of children.slice(start + 1)) {
-    if (child.tagName === "H2" || child.tagName === "HR") break;
+    if (child.tagName === "H2") break;
     if (child.tagName === "H3" && child instanceof HTMLElement) headings.push(child);
   }
   return headings;
@@ -421,24 +432,41 @@ export function NativeHtml({
     return stopFit;
   }, [content, baseUrl]);
 
-  // A topic is its <h3> and the elements after it up to the next <h2>, <h3>, or <hr>.
-  // When every topic is hidden, the "For you" <h2> and its <hr> hide too.
+  // A topic is its <h3> and the elements after it up to the next <h3> or the end of the "For you" section.
+  // When every topic is hidden, the "For you" <h2> and its section divider <hr> hide too.
   useLayoutEffect(() => {
     const container = root.current;
     if (container === null) return;
-    const headings = forYouHeadings(container);
-    let allHidden = headings.length > 0;
-    for (const heading of headings) {
-      const hide = hiddenTopics.has(heading.dataset.topic ?? "");
-      allHidden &&= hide;
-      for (let node: Node | null = heading; node !== null; node = node.nextSibling) {
-        if (node !== heading && isTopicEnd(node)) break;
-        if (node instanceof Element) node.classList.toggle("answer-pane-hidden", hide);
-      }
-    }
     const section = forYouSection(container);
     if (section === null) return;
-    section.heading.classList.toggle("answer-pane-hidden", allHidden);
+    const headings = forYouHeadings(container);
+    const visible = headings.map((heading) => !hiddenTopics.has(heading.dataset.topic ?? ""));
+    const lastVisible = visible.lastIndexOf(true);
+    const allHidden = headings.length > 0 && lastVisible < 0;
+
+    for (let i = 0; i < headings.length; i++) {
+      const heading = headings[i]!;
+      const hide = !visible[i];
+      const stop: Node | null = headings[i + 1] ?? section.end;
+      const elements: Element[] = [];
+      for (let node: Node | null = heading; node !== null && node !== stop; node = node.nextSibling) {
+        if (node instanceof Element) elements.push(node);
+      }
+      for (const element of elements) {
+        element.classList.toggle("answer-pane-hidden", hide);
+      }
+      if (!hide && i === lastVisible && i < headings.length - 1) {
+        const last = elements[elements.length - 1];
+        if (last?.tagName === "HR") last.classList.add("answer-pane-hidden");
+      }
+    }
+    for (
+      let node: Node | null = section.heading;
+      node !== null && node !== (headings[0] ?? section.end);
+      node = node.nextSibling
+    ) {
+      if (node instanceof Element) node.classList.toggle("answer-pane-hidden", allHidden);
+    }
     section.rule?.classList.toggle("answer-pane-hidden", allHidden);
   }, [content, baseUrl, hiddenTopics]);
 

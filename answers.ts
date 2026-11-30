@@ -100,6 +100,7 @@ function headingKey(text: string): string {
 interface Marker {
   tag: "h2" | "h3" | "hr" | "end";
   start: number;
+  end: number;
   text: string;
 }
 
@@ -121,6 +122,8 @@ export function stripDoneTopics(html: string, done: readonly string[]): string {
   for (const match of masked.matchAll(
     /<(h[23])\b[^>]*>([\s\S]*?)<\/\1\s*>|<hr\b[^>]*>|<\/body\s*>/giu,
   )) {
+    const start = match.index;
+    const end = start + match[0].length;
     const tag = match[1]
       ? (match[1].toLowerCase() as "h2" | "h3")
       : /^<hr/iu.test(match[0])
@@ -129,17 +132,21 @@ export function stripDoneTopics(html: string, done: readonly string[]): string {
     const text = match[2]
       ? headingKey(decodeEntities(match[2].replace(/<[^>]*>/gu, "")))
       : "";
-    markers.push({ tag, start: match.index, text });
+    markers.push({ tag, start, end, text });
   }
-  markers.push({ tag: "end", start: html.length, text: "" });
+  markers.push({ tag: "end", start: html.length, end: html.length, text: "" });
 
   const forYou = markers.findIndex(
     (marker) => marker.tag === "h2" && marker.text.toLowerCase() === "for you",
   );
   if (forYou < 0) return html;
   let sectionEnd = forYou + 1;
-  while (markers[sectionEnd]!.tag === "h3") sectionEnd += 1;
-  const topics = markers.slice(forYou + 1, sectionEnd);
+  while (markers[sectionEnd]!.tag !== "h2" && markers[sectionEnd]!.tag !== "end") {
+    sectionEnd += 1;
+  }
+  const topics = markers
+    .slice(forYou + 1, sectionEnd)
+    .filter((marker) => marker.tag === "h3");
   if (topics.length === 0) return html;
 
   const hiddenIndices = topics
@@ -153,12 +160,23 @@ export function stripDoneTopics(html: string, done: readonly string[]): string {
     );
   }
 
+  const hasNextH2 = markers[sectionEnd]!.tag === "h2";
+  const lastBeforeEnd = sectionEnd > forYou + 1 ? markers[sectionEnd - 1]! : null;
+  const trailingRule =
+    hasNextH2 &&
+    lastBeforeEnd?.tag === "hr" &&
+    masked.slice(lastBeforeEnd.end, markers[sectionEnd]!.start).trim() === ""
+      ? lastBeforeEnd
+      : null;
+
   let result = html;
   for (let i = hiddenIndices.length - 1; i >= 0; i -= 1) {
-    const topicPos = forYou + 1 + hiddenIndices[i]!;
-    result =
-      result.slice(0, markers[topicPos]!.start) +
-      result.slice(markers[topicPos + 1]!.start);
+    const index = hiddenIndices[i]!;
+    const topicEnd =
+      index < topics.length - 1
+        ? topics[index + 1]!.start
+        : (trailingRule ?? markers[sectionEnd]!).start;
+    result = result.slice(0, topics[index]!.start) + result.slice(topicEnd);
   }
   return result;
 }
