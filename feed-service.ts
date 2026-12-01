@@ -124,6 +124,11 @@ export class FeedService {
     string,
     { seq: number; message: string | null; answer: FeedAnswer | null }
   >();
+  private snapshotGeneration = 0;
+  private readonly snapshotInFlight = new Map<
+    string,
+    { gen: number; promise: Promise<FeedSnapshot> }
+  >();
 
   constructor(
     private readonly bb: BbPluginApi,
@@ -160,11 +165,18 @@ export class FeedService {
 
   async listFeedThreads(settings: FeedSettings): Promise<FeedEntry[]> {
     const managerThreadId = requiredManager(settings);
+    const sections = configuredSections(settings);
+    const [managedThreads, ...sectionThreadLists] = await Promise.all([
+      this.listAll({ parentThreadId: managerThreadId, includeHidden: true }),
+      ...sections.map((sectionId) =>
+        this.listAll({ sectionId, hasParent: false }).then((threads) => ({
+          sectionId,
+          threads,
+        })),
+      ),
+    ]);
     const entries = new Map<string, FeedEntry>();
-    for (const thread of await this.listAll({
-      parentThreadId: managerThreadId,
-      includeHidden: true,
-    })) {
+    for (const thread of managedThreads) {
       if (this.isFeedThreadResponse(thread, settings)) {
         entries.set(thread.id, {
           thread,
@@ -175,8 +187,8 @@ export class FeedService {
         });
       }
     }
-    for (const sectionId of configuredSections(settings)) {
-      for (const thread of await this.listAll({ sectionId, hasParent: false })) {
+    for (const { sectionId, threads } of sectionThreadLists) {
+      for (const thread of threads) {
         if (
           thread.sectionId === sectionId &&
           this.isFeedThreadResponse(thread, settings) &&
@@ -223,6 +235,23 @@ export class FeedService {
   }
 
   async snapshot(surfaceThreadId: string): Promise<FeedSnapshot> {
+    const key = surfaceThreadId.trim();
+    const existing = this.snapshotInFlight.get(key);
+    if (existing !== undefined) {
+      if (existing.gen === this.snapshotGeneration) return existing.promise;
+      await existing.promise.catch(() => undefined);
+    }
+    const gen = this.snapshotGeneration;
+    const promise = this.computeSnapshot(surfaceThreadId).finally(() => {
+      if (this.snapshotInFlight.get(key)?.promise === promise) {
+        this.snapshotInFlight.delete(key);
+      }
+    });
+    this.snapshotInFlight.set(key, { gen, promise });
+    return promise;
+  }
+
+  private async computeSnapshot(surfaceThreadId: string): Promise<FeedSnapshot> {
     const settings = await this.readSettings();
     const managerThreadId = requiredManager(settings);
     this.assertSurface(surfaceThreadId, managerThreadId);
@@ -230,12 +259,12 @@ export class FeedService {
     const entries = await this.listFeedThreads(settings);
     const threads = entries.map((entry) => entry.thread);
     const ids = threads.map((thread) => thread.id);
-    const runtimeFacts = await this.runtimeFacts(threads);
-    const activeDescendantOwners = await this.activeDescendantOwners(
-      managerThreadId,
-      new Set(ids),
-    );
-    const { work: descendantWork, waiting } = await this.descendantWork(threads);
+    const [runtimeFacts, activeDescendantOwners, { work: descendantWork, waiting }] =
+      await Promise.all([
+        this.runtimeFacts(threads),
+        this.activeDescendantOwners(managerThreadId, new Set(ids)),
+        this.descendantWork(threads),
+      ]);
     const facts: ThreadFacts[] = entries.map((entry, index) => {
       const { thread } = entry;
       return {
@@ -393,8 +422,16 @@ export class FeedService {
     threadId: string;
     text: string;
   }): Promise<{ accepted: true }> {
-    await this.authorizedManager(input.surfaceThreadId);
-    await this.requireFeedThread(input.threadId);
+    const settings = await this.readSettings();
+    const managerThreadId = requiredManager(settings);
+    this.assertSurface(input.surfaceThreadId, managerThreadId);
+    const [, target] = await Promise.all([
+      this.requireLiveManager(managerThreadId),
+      this.getThreadIfPresent(input.threadId),
+    ]);
+    if (target === null || !this.isFeedThreadResponse(target, settings)) {
+      throw new Error("The target is not a Feed thread.");
+    }
     await this.bb.sdk.threads.send({
       threadId: input.threadId,
       mode: "auto",
@@ -453,6 +490,7 @@ export class FeedService {
   }
 
   publish(threadId: string, reason: string): void {
+    this.snapshotGeneration += 1;
     this.bb.realtime.publish("feed-invalidated", { threadId, reason });
   }
 

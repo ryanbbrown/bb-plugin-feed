@@ -1,7 +1,12 @@
 /** Renders an HTML answer as normal BB page content, with BB's own link components. Same as native-html.tsx in the Answer Panel plugin. */
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Markdown, UrlLink, useBbNavigate, type ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
+import {
+  UrlLink,
+  experimental_FileLink as FileLink,
+  useBbNavigate,
+  type ExperimentalLiveFileTarget,
+} from "@get-bb/plugin-sdk/app";
 
 /** Styles plain semantic HTML in BB's theme. The answer's own CSS comes after it and wins. */
 const BASE_CSS = `
@@ -29,7 +34,6 @@ th{background:var(--muted);font-weight:600}
 blockquote{margin:.6em 0;padding-left:12px;border-left:3px solid var(--border);color:var(--muted-foreground)}
 img,svg{max-width:100%}
 b,strong{font-weight:600}
-.answer-pane-file,.answer-pane-file *:not(svg,path){display:inline;margin:0;padding:0;font:inherit;color:inherit}
 .answer-pane-topic{display:flex;align-items:baseline;gap:8px}
 .answer-pane-topic-text{flex:1;min-width:0}
 .answer-pane-done{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid var(--border);border-radius:6px;padding:1px 8px;font-size:12px;font-weight:500;color:var(--muted-foreground);background:transparent;cursor:pointer}
@@ -284,54 +288,20 @@ function prepare(content: string, baseUrl: string): { body: HTMLElement; css: st
   return { body: doc.body, css, links, slots };
 }
 
-/** Markdown link text: the link's plain text, with Markdown punctuation escaped. */
-function markdownText(html: string): string {
-  const element = document.createElement("span");
-  element.innerHTML = html;
-  const text = (element.textContent ?? "").replace(/\s+/g, " ").trim() || "link";
-  return text.replace(/[\\`*_[\]<>]/g, (match) => `\\${match}`);
-}
-
-/**
- * A file link rendered by BB's chat Markdown, so that it has the chat's right-click menu.
- * A plain click opens the file in its default viewer, as in chat.
- */
+/** A file link rendered with BB's native FileLink so clicks preview the file and right-click shows BB's menu. */
 function FileAnswerLink({
   html,
+  title,
   target,
-  absolutePath,
-  threadId,
-  storageRootPath,
 }: {
   html: string;
+  title?: string;
   target: ExperimentalLiveFileTarget;
-  absolutePath: string;
-  threadId: string;
-  storageRootPath: string;
 }): ReactNode {
-  const navigate = useBbNavigate();
   return (
-    <span
-      className="answer-pane-file"
-      // Inside a plugin, the Markdown link's own click does not open the file.
-      onClickCapture={(event) => {
-        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        // React also delivers clicks from the link's context menu, which BB renders in a portal.
-        if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target)) return;
-        event.preventDefault();
-        event.stopPropagation();
-        navigate.experimental_openFilePreview({ target, location: null });
-      }}
-    >
-      <Markdown
-        content={`[${markdownText(html)}](<${absolutePath}>)`}
-        experimental_document={{
-          threadId,
-          rootPath: storageRootPath,
-          target: { kind: "thread-storage", threadId, path: "answer.html" },
-        }}
-      />
-    </span>
+    <FileLink target={target} location={null} title={title}>
+      <span dangerouslySetInnerHTML={{ __html: html }} />
+    </FileLink>
   );
 }
 
@@ -339,12 +309,10 @@ function AnswerLink({
   link,
   threadId,
   hostId,
-  storageRootPath,
 }: {
   link: Link;
   threadId: string;
   hostId: string;
-  storageRootPath: string;
 }): ReactNode {
   const navigate = useBbNavigate();
   const children = <span dangerouslySetInnerHTML={{ __html: link.html }} />;
@@ -360,20 +328,16 @@ function AnswerLink({
       return (
         <FileAnswerLink
           html={link.html}
+          title={title}
           target={{ kind: "host", hostId, path: link.target.path }}
-          absolutePath={link.target.path}
-          threadId={threadId}
-          storageRootPath={storageRootPath}
         />
       );
     case "storage-file":
       return (
         <FileAnswerLink
           html={link.html}
+          title={title}
           target={{ kind: "thread-storage", threadId, path: link.target.path }}
-          absolutePath={`${storageRootPath}/${link.target.path}`}
-          threadId={threadId}
-          storageRootPath={storageRootPath}
         />
       );
     case "thread": {
@@ -489,7 +453,7 @@ export function NativeHtml({
     <>
       <div ref={root} className="answer-pane-html" />
       {links.map((link, index) =>
-        createPortal(<AnswerLink link={link} threadId={threadId} hostId={hostId} storageRootPath={storageRootPath} />, link.slot, String(index)),
+        createPortal(<AnswerLink link={link} threadId={threadId} hostId={hostId} />, link.slot, String(index)),
       )}
     </>
   );

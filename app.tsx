@@ -142,12 +142,19 @@ function useQueueSnapshot(threadId: string, sectionIds: readonly string[]) {
     return cached ? { status: "ready", snapshot: cached } : { status: "loading" };
   });
   const requestSequence = useRef(0);
+  const inFlight = useRef(false);
+  const pendingRefresh = useRef(false);
 
   useEffect(() => {
     if (state.status === "ready") snapshotCache.set(threadId, state.snapshot);
   }, [state, threadId]);
 
   const refresh = useCallback(async () => {
+    if (inFlight.current) {
+      pendingRefresh.current = true;
+      return;
+    }
+    inFlight.current = true;
     const sequence = ++requestSequence.current;
     try {
       const snapshot = await rpc.call("queueSnapshot", {
@@ -159,6 +166,12 @@ function useQueueSnapshot(threadId: string, sectionIds: readonly string[]) {
     } catch (cause) {
       if (sequence === requestSequence.current) {
         setState({ status: "error", message: boundedError(cause) });
+      }
+    } finally {
+      inFlight.current = false;
+      if (pendingRefresh.current) {
+        pendingRefresh.current = false;
+        void refresh();
       }
     }
   }, [rpc, threadId]);
@@ -204,7 +217,9 @@ function useQueueSnapshot(threadId: string, sectionIds: readonly string[]) {
     let timeout: number | undefined;
     const schedule = () => {
       timeout = window.setTimeout(() => {
-        void refresh().finally(() => {
+        const work =
+          document.visibilityState === "visible" ? refresh() : Promise.resolve();
+        void work.finally(() => {
           if (!cancelled) schedule();
         });
       }, REFRESH_INTERVAL_MS);
@@ -407,6 +422,8 @@ function FeedRowView({
   sectionNames,
   now,
   mutation,
+  externalReplyError,
+  onClearReplyError,
   onNavigate,
   onPause,
   onArchive,
@@ -419,12 +436,14 @@ function FeedRowView({
   sectionNames: Snapshot["sectionNames"];
   now: number;
   mutation: string | null;
+  externalReplyError: string | null;
+  onClearReplyError: () => void;
   onNavigate: () => void;
   onPause: () => void;
   onArchive: () => void;
   onDetach: () => void;
   onMoveSection: () => void;
-  onReply: (text: string) => Promise<void>;
+  onReply: (text: string) => void;
   onMarkAnswerDone: (heading: string) => Promise<void>;
 }) {
   const [replyDraft, setReplyDraft] = useState(() => readReplyDraft(row.id));
@@ -432,8 +451,6 @@ function FeedRowView({
   // A form restored from a saved draft does not take focus when the panel mounts.
   const restoredReplyOpen = useRef(replyOpen);
   const [replyError, setReplyError] = useState<string | null>(null);
-  const [replySending, setReplySending] = useState(false);
-  const replySendingRef = useRef(false);
   const restoreReplyFocus = useRef(false);
   const replyButtonRef = useRef<HTMLButtonElement>(null);
   const replyInputRef = useRef<HTMLTextAreaElement>(null);
@@ -442,60 +459,56 @@ function FeedRowView({
   const replyInputId = `${replyId}-input`;
   const replyHintId = `${replyId}-hint`;
   const replyErrorId = `${replyId}-error`;
-  const busy = mutation !== null || replySending;
+  const activeReplyError = replyError ?? externalReplyError;
+  const busy = mutation !== null;
   // A nested row only links to its thread: the server acts on Feed threads only.
   const nested = row.parentTitle !== null;
+  useEffect(() => {
+    if (externalReplyError === null) return;
+    const restored = readReplyDraft(row.id);
+    if (restored.length > 0) setReplyDraft(restored);
+    restoredReplyOpen.current = true;
+    setReplyOpen(true);
+  }, [externalReplyError, row.id]);
   useEffect(() => {
     if (replyOpen && !restoredReplyOpen.current) replyInputRef.current?.focus();
     restoredReplyOpen.current = false;
   }, [replyOpen]);
   useEffect(() => {
-    if (!replyOpen && !replySending && restoreReplyFocus.current) {
+    if (!replyOpen && restoreReplyFocus.current) {
       restoreReplyFocus.current = false;
       replyButtonRef.current?.focus();
     }
-  }, [replyOpen, replySending]);
+  }, [replyOpen]);
   const openReply = () => {
     setReplyError(null);
+    onClearReplyError();
     setReplyOpen(true);
     if (replyOpen) replyInputRef.current?.focus();
   };
   const cancelReply = () => {
     setReplyError(null);
+    onClearReplyError();
     setReplyDraft("");
     writeReplyDraft(row.id, "");
     setReplyOpen(false);
     replyButtonRef.current?.focus();
   };
-  const submitReply = async (event: FormEvent<HTMLFormElement>) => {
+  const submitReply = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (replySendingRef.current) return;
     if (replyDraft.trim().length === 0) {
       setReplyError("Enter a reply.");
       replyInputRef.current?.focus();
       return;
     }
     const text = replyDraft;
-    replySendingRef.current = true;
-    setReplySending(true);
     setReplyError(null);
-    // The row can move sections and remount before the send returns; the new row must start closed.
-    writeReplyDraft(row.id, "");
-    writeRowDisclosure(row.id, { expanded: false, fingerprint });
-    try {
-      await onReply(text);
-      restoreReplyFocus.current = true;
-      setReplyDraft("");
-      setReplyOpen(false);
-      collapseDisclosure();
-    } catch (cause) {
-      writeReplyDraft(row.id, text);
-      writeRowDisclosure(row.id, { expanded, fingerprint });
-      setReplyError(boundedError(cause));
-    } finally {
-      replySendingRef.current = false;
-      setReplySending(false);
-    }
+    onClearReplyError();
+    restoreReplyFocus.current = true;
+    setReplyDraft("");
+    setReplyOpen(false);
+    collapseDisclosure();
+    onReply(text);
   };
   const handleReplyKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (
@@ -788,9 +801,8 @@ function FeedRowView({
       {replyOpen ? (
         <form
           id={replyFormId}
-          aria-busy={replySending}
           className="mt-2 space-y-2 rounded-md border border-border bg-background p-2.5"
-          onSubmit={(event) => void submitReply(event)}
+          onSubmit={submitReply}
         >
           <label
             htmlFor={replyInputId}
@@ -804,19 +816,19 @@ function FeedRowView({
             name="reply"
             rows={3}
             autoComplete="off"
-            aria-invalid={replyError !== null}
+            aria-invalid={activeReplyError !== null}
             aria-describedby={
-              replyError === null
+              activeReplyError === null
                 ? replyHintId
                 : `${replyHintId} ${replyErrorId}`
             }
             aria-keyshortcuts="Meta+Enter Control+Enter"
-            disabled={replySending}
             value={replyDraft}
             onChange={(event) => {
               setReplyDraft(event.target.value);
               writeReplyDraft(row.id, event.target.value);
               setReplyError(null);
+              onClearReplyError();
             }}
             onKeyDown={handleReplyKeyDown}
             className="min-h-16 w-full resize-y rounded-md border border-input bg-background px-2.5 py-2 text-sm text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50"
@@ -825,19 +837,18 @@ function FeedRowView({
           <p id={replyHintId} className="text-[11px] text-muted-foreground">
             Press ⌘ or Ctrl+Enter to send. Enter adds a new line.
           </p>
-          {replyError === null ? null : (
+          {activeReplyError === null ? null : (
             <p
               id={replyErrorId}
               role="alert"
               className="break-words text-xs text-destructive"
             >
-              {replyError}
+              {activeReplyError}
             </p>
           )}
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              disabled={replySending}
               onClick={cancelReply}
               className="min-h-7 cursor-pointer rounded-md px-2 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -845,10 +856,9 @@ function FeedRowView({
             </button>
             <button
               type="submit"
-              disabled={replySending}
               className="min-h-7 cursor-pointer rounded-md border border-border bg-foreground px-2.5 text-xs font-medium text-background hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              {replySending ? "Sending…" : "Send"}
+              Send
             </button>
           </div>
         </form>
@@ -875,6 +885,8 @@ function FeedPanelContent({
     useQueueSnapshot(threadId, sectionIds);
   const [mutation, setMutation] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [replyErrors, setReplyErrors] = useState<Record<string, string>>({});
+  const sendingReplies = useRef(new Set<string>());
   const [clearing, setClearing] = useState(false);
   const [sortOrder, setSortOrder] = useState<SortOrder>(readSortOrder);
   const [now, setNow] = useState(() => Date.now());
@@ -1004,15 +1016,19 @@ function FeedPanelContent({
       rpc.call("moveSection", { surfaceThreadId: threadId, threadId: row.id }),
     );
   // R21a: the reply quotes the line the user saw.
-  const sendReply = async (row: FeedRow, text: string) => {
-    await rpc.call("sendReply", {
-      surfaceThreadId: threadId,
-      threadId: row.id,
-      text: row.summarizing || row.oneLine === null
-        ? text
-        : `[Re: ${JSON.stringify(row.oneLine)}]\n\n${text}`,
+  // The row moves to In progress at once; a failed send puts the row, draft, and error back.
+  const sendReply = (row: FeedRow, text: string) => {
+    if (sendingReplies.current.has(row.id)) return;
+    sendingReplies.current.add(row.id);
+    const fingerprint = rowContentFingerprint(row);
+    writeReplyDraft(row.id, "");
+    writeRowDisclosure(row.id, { expanded: false, fingerprint });
+    setReplyErrors((current) => {
+      if (!(row.id in current)) return current;
+      const next = { ...current };
+      delete next[row.id];
+      return next;
     });
-    // The row moves to In progress at once; the refresh confirms it in the background.
     supersedeRefresh();
     setState((current) =>
       current.status !== "ready"
@@ -1034,7 +1050,29 @@ function FeedPanelContent({
             },
           },
     );
-    void refresh();
+    void rpc
+      .call("sendReply", {
+        surfaceThreadId: threadId,
+        threadId: row.id,
+        text: row.summarizing || row.oneLine === null
+          ? text
+          : `[Re: ${JSON.stringify(row.oneLine)}]\n\n${text}`,
+      })
+      .then(() => {
+        sendingReplies.current.delete(row.id);
+        void refresh();
+      })
+      .catch((cause) => {
+        sendingReplies.current.delete(row.id);
+        writeReplyDraft(row.id, text);
+        writeRowDisclosure(row.id, { expanded: true, fingerprint });
+        supersedeRefresh();
+        replaceRow(row);
+        setReplyErrors((current) => ({
+          ...current,
+          [row.id]: boundedError(cause),
+        }));
+      });
   };
   const markAnswerDone = async (row: FeedRow, heading: string) => {
     await rpc.call("markAnswerDone", {
@@ -1139,6 +1177,15 @@ function FeedPanelContent({
                     sectionNames={snapshot.sectionNames}
                     now={now}
                     mutation={mutation}
+                    externalReplyError={replyErrors[row.id] ?? null}
+                    onClearReplyError={() =>
+                      setReplyErrors((current) => {
+                        if (!(row.id in current)) return current;
+                        const next = { ...current };
+                        delete next[row.id];
+                        return next;
+                      })
+                    }
                     onNavigate={() => navigate.toThread(row.id)}
                     onPause={() => void setPaused(row)}
                     onArchive={() => void archive(row)}

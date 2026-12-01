@@ -342,11 +342,13 @@ describe("queue panel", () => {
         slot.queryByRole("textbox", { name: "Reply to Review child result" }),
       ).toBeNull();
     });
-    expect(replyButton.getAttribute("aria-expanded")).toBe("false");
-    expect(document.activeElement).toBe(replyButton);
     expect(queueSnapshot).toHaveBeenCalledTimes(2);
 
-    fireEvent.click(replyButton);
+    const nextReplyButton = await slot.findByRole("button", {
+      name: "Reply to Review child result",
+    });
+    expect(nextReplyButton.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(nextReplyButton);
     expect(
       (
         (await slot.findByRole("textbox", {
@@ -356,7 +358,7 @@ describe("queue panel", () => {
     ).toBe("");
   });
 
-  it("keeps a failed reply draft and prevents duplicate submits", async () => {
+  it("moves the row to In progress at once and restores the draft on failure", async () => {
     let rejectSend!: (cause: Error) => void;
     const pending = new Promise<{ accepted: true }>((_resolve, reject) => {
       rejectSend = reject;
@@ -379,12 +381,13 @@ describe("queue panel", () => {
     fireEvent.submit(form);
 
     expect(sendReply).toHaveBeenCalledOnce();
-    expect(form.getAttribute("aria-busy")).toBe("true");
-    expect(input.disabled).toBe(true);
-    expect(slot.getByRole("button", { name: "Sending…" })).toHaveProperty(
-      "disabled",
-      true,
-    );
+    expect(slot.queryByRole("button", { name: "Sending…" })).toBeNull();
+    expect(
+      slot.queryByRole("textbox", { name: "Reply to Review child result" }),
+    ).toBeNull();
+    const inProgress = slot.getByRole("region", { name: "In progress" });
+    expect(inProgress.textContent).toContain("Review child result");
+    expect(inProgress.textContent).toContain("Active");
 
     await act(async () => {
       rejectSend(new Error("x".repeat(300)));
@@ -394,9 +397,15 @@ describe("queue panel", () => {
     const error = await slot.findByRole("alert");
     expect(error.textContent?.endsWith("…")).toBe(true);
     expect(error.textContent?.length).toBe(240);
-    expect(input.value).toBe(exactDraft);
-    expect(input.disabled).toBe(false);
-    expect(replyButton.getAttribute("aria-expanded")).toBe("true");
+    const restoredInput = (await slot.findByRole("textbox", {
+      name: "Reply to Review child result",
+    })) as HTMLTextAreaElement;
+    expect(restoredInput.value).toBe(exactDraft);
+    expect(restoredInput.disabled).toBe(false);
+    const restoredReplyButton = await slot.findByRole("button", {
+      name: "Reply to Review child result",
+    });
+    expect(restoredReplyButton.getAttribute("aria-expanded")).toBe("true");
   });
 
   it("shows neutral review state without New result or a stale summary", async () => {
